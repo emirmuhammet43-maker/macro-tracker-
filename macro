@@ -1,0 +1,694 @@
+import React, { useEffect, useMemo, useReducer, useState } from "react";
+import { motion } from "framer-motion";
+import {
+  Calculator,
+  Plus,
+  Download,
+  Upload,
+  Trash2,
+  ChevronLeft,
+  ChevronRight,
+  Flame,
+  Settings,
+  PieChart as PieIcon,
+  Scale,
+  Search,
+  Target,
+  Save,
+  Loader2,
+} from "lucide-react";
+import {
+  LineChart,
+  Line,
+  XAxis,
+  YAxis,
+  Tooltip,
+  ResponsiveContainer,
+  ReferenceLine,
+} from "recharts";
+
+/**
+ * MacroForge — A single-file React app for daily macro tracking.
+ * - TailwindCSS for styling
+ * - Framer Motion for micro-animations
+ * - Lucide icons
+ * - Recharts for simple progress charting
+ * - LocalStorage persistence (no backend required)
+ *
+ * Tip: You can export/import your data as JSON, or export CSV for spreadsheets.
+ */
+
+// --------------------------- Utility Helpers --------------------------- //
+const clamp = (v, min, max) => Math.min(Math.max(v ?? 0, min), max);
+const toNumber = (v, d = 0) => (isFinite(Number(v)) ? Number(v) : d);
+const fmt = (n, d = 0) => (isFinite(n) ? n.toFixed(d) : "0");
+const todayStr = () => new Date().toISOString().slice(0, 10);
+const kgFromLbs = (lbs) => lbs * 0.45359237;
+const cmFromIn = (inch) => inch * 2.54;
+
+// Kcals from macros
+const kcal = {
+  p: (g) => 4 * g,
+  c: (g) => 4 * g,
+  f: (g) => 9 * g,
+};
+
+// Mifflin–St Jeor BMR
+const msjBMR = ({ sex, weight_kg, height_cm, age }) => {
+  const s = sex === "male" ? 5 : -161;
+  return 10 * weight_kg + 6.25 * height_cm - 5 * age + s;
+};
+
+const activityFactor = (lvl) =>
+  ({
+    sedentary: 1.2,
+    light: 1.375,
+    moderate: 1.55,
+    active: 1.725,
+    very_active: 1.9,
+  }[lvl] || 1.2);
+
+const goalAdj = (goal) =>
+  ({
+    cut: -0.15, // -15%
+    maintain: 0,
+    bulk: 0.15, // +15%
+  }[goal] || 0);
+
+// Default food library (per 100g unless noted)
+const DEFAULT_FOODS = [
+  { id: "chicken", name: "Chicken Breast (cooked)", unit: "g", per: 100, p: 31, c: 0, f: 3.6 },
+  { id: "rice", name: "White Rice (cooked)", unit: "g", per: 100, p: 2.7, c: 28, f: 0.3 },
+  { id: "oats", name: "Oats (dry)", unit: "g", per: 100, p: 16.9, c: 66.3, f: 6.9 },
+  { id: "egg", name: "Egg (1 large)", unit: "serving", per: 1, p: 6, c: 0.6, f: 5 },
+  { id: "banana", name: "Banana (medium)", unit: "serving", per: 1, p: 1.3, c: 27, f: 0.4 },
+  { id: "broccoli", name: "Broccoli (raw)", unit: "g", per: 100, p: 2.8, c: 7, f: 0.4 },
+  { id: "salmon", name: "Salmon (cooked)", unit: "g", per: 100, p: 25, c: 0, f: 13 },
+  { id: "pb", name: "Peanut Butter", unit: "g", per: 32, p: 8, c: 7, f: 16 },
+  { id: "yogurt", name: "Greek Yogurt (plain)", unit: "g", per: 170, p: 17, c: 6, f: 0 },
+  { id: "whey", name: "Whey Protein (1 scoop)", unit: "serving", per: 1, p: 24, c: 3, f: 2 },
+  { id: "olive", name: "Olive Oil (1 tbsp)", unit: "serving", per: 1, p: 0, c: 0, f: 14 },
+];
+
+// --------------------------- State & Storage --------------------------- //
+const STORAGE_KEY = "macroforge_state_v1";
+
+const initialState = {
+  profile: {
+    sex: "male",
+    age: 21,
+    height_cm: 190,
+    weight_kg: 102,
+    activity: "moderate",
+    goal: "cut",
+    protein_g_per_kg: 2.0,
+    fat_percent: 0.25, // of total calories
+  },
+  foods: DEFAULT_FOODS,
+  diary: {
+    // date: { entries: [ { foodId, name, qty, unit, p,c,f, per } ] }
+  },
+  unitPref: {
+    system: "metric", // or "imperial"
+  },
+};
+
+function reducer(state, action) {
+  switch (action.type) {
+    case "LOAD":
+      return action.payload;
+    case "UPDATE_PROFILE":
+      return { ...state, profile: { ...state.profile, ...action.payload } };
+    case "ADD_FOOD":
+      return { ...state, foods: [...state.foods, action.payload] };
+    case "DELETE_FOOD":
+      return { ...state, foods: state.foods.filter((f) => f.id !== action.id) };
+    case "ADD_ENTRY": {
+      const { date, entry } = action;
+      const day = state.diary[date] || { entries: [] };
+      return {
+        ...state,
+        diary: {
+          ...state.diary,
+          [date]: { entries: [...day.entries, entry] },
+        },
+      };
+    }
+    case "DELETE_ENTRY": {
+      const { date, idx } = action;
+      const day = state.diary[date];
+      if (!day) return state;
+      const next = { entries: day.entries.filter((_, i) => i !== idx) };
+      return { ...state, diary: { ...state.diary, [date]: next } };
+    }
+    case "UNIT_PREF":
+      return { ...state, unitPref: { system: action.system } };
+    case "RESET_DAY": {
+      const { date } = action;
+      const next = { ...state.diary };
+      delete next[date];
+      return { ...state, diary: next };
+    }
+    case "IMPORT_STATE":
+      return action.payload;
+    default:
+      return state;
+  }
+}
+
+// --------------------------- Core Calculations --------------------------- //
+function useTargets(profile) {
+  const { sex, age, height_cm, weight_kg, activity, goal, protein_g_per_kg, fat_percent } = profile;
+  const bmr = msjBMR({ sex, age, height_cm, weight_kg });
+  const tdee = bmr * activityFactor(activity);
+  const targetKcal = tdee * (1 + goalAdj(goal));
+
+  const protein = clamp(weight_kg * protein_g_per_kg, 60, 300); // prevent extremes
+  const fatKcal = clamp(targetKcal * fat_percent, 200, 2000);
+  const fat = fatKcal / 9;
+  const carbsKcal = targetKcal - (kcal.p(protein) + fatKcal);
+  const carbs = Math.max(0, carbsKcal / 4);
+
+  return { bmr, tdee, targetKcal, protein, fat, carbs };
+}
+
+function sumEntries(entries) {
+  const tot = entries.reduce(
+    (acc, e) => {
+      const factor = e.qty / e.per;
+      acc.p += e.p * factor;
+      acc.c += e.c * factor;
+      acc.f += e.f * factor;
+      return acc;
+    },
+    { p: 0, c: 0, f: 0 }
+  );
+  return { ...tot, kcal: kcal.p(tot.p) + kcal.c(tot.c) + kcal.f(tot.f) };
+}
+
+// --------------------------- Components --------------------------- //
+function Section({ title, icon: Icon, children, actions }) {
+  return (
+    <div className="bg-white/70 backdrop-blur rounded-2xl shadow-sm border p-4 md:p-6">
+      <div className="flex items-center justify-between mb-4">
+        <div className="flex items-center gap-2">
+          {Icon && <Icon className="w-5 h-5" />}
+          <h2 className="text-lg md:text-xl font-semibold">{title}</h2>
+        </div>
+        <div className="flex items-center gap-2">{actions}</div>
+      </div>
+      {children}
+    </div>
+  );
+}
+
+function Stat({ label, value, sub }) {
+  return (
+    <div className="p-3 rounded-xl bg-gray-50 border">
+      <div className="text-xs text-gray-500">{label}</div>
+      <div className="text-lg font-semibold">{value}</div>
+      {sub && <div className="text-xs text-gray-500">{sub}</div>}
+    </div>
+  );
+}
+
+function Progress({ value, target, label }) {
+  const pct = clamp((value / Math.max(1, target)) * 100, 0, 100);
+  return (
+    <div>
+      <div className="flex justify-between text-xs mb-1">
+        <span>{label}</span>
+        <span>
+          {fmt(value, 0)} / {fmt(target, 0)} ({fmt(pct, 0)}%)
+        </span>
+      </div>
+      <div className="h-3 bg-gray-200 rounded-full overflow-hidden">
+        <motion.div
+          className="h-full bg-black"
+          initial={{ width: 0 }}
+          animate={{ width: `${pct}%` }}
+          transition={{ type: "spring", stiffness: 100, damping: 20 }}
+        />
+      </div>
+    </div>
+  );
+}
+
+function DateNav({ date, setDate }) {
+  const shift = (d) => {
+    const dt = new Date(date);
+    dt.setDate(dt.getDate() + d);
+    setDate(dt.toISOString().slice(0, 10));
+  };
+  return (
+    <div className="flex items-center gap-2">
+      <button className="btn" onClick={() => shift(-1)} aria-label="Prev day">
+        <ChevronLeft className="w-4 h-4" />
+      </button>
+      <input
+        type="date"
+        value={date}
+        onChange={(e) => setDate(e.target.value)}
+        className="input"
+      />
+      <button className="btn" onClick={() => setDate(todayStr())}>
+        Today
+      </button>
+      <button className="btn" onClick={() => shift(1)} aria-label="Next day">
+        <ChevronRight className="w-4 h-4" />
+      </button>
+    </div>
+  );
+}
+
+function ProfileForm({ profile, onChange }) {
+  const sys = [
+    { label: "Male", v: "male" },
+    { label: "Female", v: "female" },
+  ];
+  return (
+    <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+      <div>
+        <label className="label">Sex</label>
+        <select className="input" value={profile.sex} onChange={(e) => onChange({ sex: e.target.value })}>
+          {sys.map((o) => (
+            <option key={o.v} value={o.v}>
+              {o.label}
+            </option>
+          ))}
+        </select>
+      </div>
+      <div>
+        <label className="label">Age</label>
+        <input className="input" type="number" value={profile.age}
+          onChange={(e) => onChange({ age: toNumber(e.target.value, profile.age) })} />
+      </div>
+      <div>
+        <label className="label">Height (cm)</label>
+        <input className="input" type="number" value={profile.height_cm}
+          onChange={(e) => onChange({ height_cm: toNumber(e.target.value, profile.height_cm) })} />
+      </div>
+      <div>
+        <label className="label">Weight (kg)</label>
+        <input className="input" type="number" value={profile.weight_kg}
+          onChange={(e) => onChange({ weight_kg: toNumber(e.target.value, profile.weight_kg) })} />
+      </div>
+      <div>
+        <label className="label">Activity</label>
+        <select className="input" value={profile.activity} onChange={(e) => onChange({ activity: e.target.value })}>
+          <option value="sedentary">Sedentary</option>
+          <option value="light">Light (1-3x/wk)</option>
+          <option value="moderate">Moderate (3-5x/wk)</option>
+          <option value="active">Active (6-7x/wk)</option>
+          <option value="very_active">Very Active</option>
+        </select>
+      </div>
+      <div>
+        <label className="label">Goal</label>
+        <select className="input" value={profile.goal} onChange={(e) => onChange({ goal: e.target.value })}>
+          <option value="cut">Cut</option>
+          <option value="maintain">Maintain</option>
+          <option value="bulk">Bulk</option>
+        </select>
+      </div>
+      <div>
+        <label className="label">Protein (g/kg)</label>
+        <input className="input" type="number" step="0.1" value={profile.protein_g_per_kg}
+          onChange={(e) => onChange({ protein_g_per_kg: toNumber(e.target.value, profile.protein_g_per_kg) })} />
+      </div>
+      <div>
+        <label className="label">Fat (% kcal)</label>
+        <input className="input" type="number" step="0.01" value={profile.fat_percent}
+          onChange={(e) => onChange({ fat_percent: clamp(toNumber(e.target.value), 0.1, 0.6) })} />
+      </div>
+    </div>
+  );
+}
+
+function MacroSummary({ targets, totals }) {
+  const rows = [
+    { k: "Calories", v: totals.kcal, t: targets.targetKcal, unit: "kcal" },
+    { k: "Protein", v: totals.p, t: targets.protein, unit: "g" },
+    { k: "Carbs", v: totals.c, t: targets.carbs, unit: "g" },
+    { k: "Fats", v: totals.f, t: targets.fat, unit: "g" },
+  ];
+  return (
+    <div className="grid gap-3">
+      <div className="grid md:grid-cols-4 gap-3">
+        {rows.map((r) => (
+          <Stat key={r.k} label={r.k} value={`${fmt(r.v, 0)} ${r.unit}`} sub={`Target: ${fmt(r.t, 0)} ${r.unit}`} />
+        ))}
+      </div>
+      <div className="grid md:grid-cols-2 gap-3">
+        <Progress value={totals.kcal} target={targets.targetKcal} label="Calories" />
+        <div className="grid gap-3">
+          <Progress value={totals.p} target={targets.protein} label="Protein" />
+          <Progress value={totals.c} target={targets.carbs} label="Carbs" />
+          <Progress value={totals.f} target={targets.fat} label="Fats" />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function FoodSearch({ foods, onPick }) {
+  const [q, setQ] = useState("");
+  const filtered = useMemo(() =>
+    foods.filter((f) => f.name.toLowerCase().includes(q.toLowerCase())), [q, foods]
+  );
+  return (
+    <div>
+      <div className="flex items-center gap-2 mb-2">
+        <div className="relative flex-1">
+          <Search className="w-4 h-4 absolute left-2 top-1/2 -translate-y-1/2 text-gray-400" />
+          <input className="input pl-8" placeholder="Search foods…" value={q} onChange={(e) => setQ(e.target.value)} />
+        </div>
+      </div>
+      <div className="max-h-56 overflow-auto border rounded-xl divide-y">
+        {filtered.map((f) => (
+          <button key={f.id} className="w-full text-left p-2 hover:bg-gray-50" onClick={() => onPick(f)}>
+            <div className="font-medium">{f.name}</div>
+            <div className="text-xs text-gray-500">per {f.per} {f.unit} — P {f.p}g · C {f.c}g · F {f.f}g</div>
+          </button>
+        ))}
+        {filtered.length === 0 && (
+          <div className="p-3 text-sm text-gray-500">No foods found.</div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function AddFoodForm({ onAdd }) {
+  const [form, setForm] = useState({ name: "", unit: "g", per: 100, p: 0, c: 0, f: 0 });
+  const valid = form.name && form.per > 0;
+  return (
+    <div className="grid md:grid-cols-6 gap-2 items-end">
+      <div className="md:col-span-2">
+        <label className="label">Name</label>
+        <input className="input" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+      </div>
+      <div>
+        <label className="label">Unit</label>
+        <select className="input" value={form.unit} onChange={(e) => setForm({ ...form, unit: e.target.value })}>
+          <option value="g">g</option>
+          <option value="serving">serving</option>
+        </select>
+      </div>
+      <div>
+        <label className="label">Per</label>
+        <input className="input" type="number" value={form.per} onChange={(e) => setForm({ ...form, per: toNumber(e.target.value, 100) })} />
+      </div>
+      <div>
+        <label className="label">Protein (g)</label>
+        <input className="input" type="number" value={form.p} onChange={(e) => setForm({ ...form, p: toNumber(e.target.value, 0) })} />
+      </div>
+      <div>
+        <label className="label">Carbs (g)</label>
+        <input className="input" type="number" value={form.c} onChange={(e) => setForm({ ...form, c: toNumber(e.target.value, 0) })} />
+      </div>
+      <div>
+        <label className="label">Fats (g)</label>
+        <input className="input" type="number" value={form.f} onChange={(e) => setForm({ ...form, f: toNumber(e.target.value, 0) })} />
+      </div>
+      <div className="md:col-span-6">
+        <button className="btn primary mt-2" disabled={!valid} onClick={() => onAdd(form)}>
+          <Plus className="w-4 h-4 mr-1" /> Add Food to Library
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function Diary({ date, day, onAdd, onDelete, foods }) {
+  const [picked, setPicked] = useState(null);
+  const [qty, setQty] = useState(100);
+  return (
+    <div className="grid md:grid-cols-2 gap-4">
+      <div>
+        <FoodSearch foods={foods} onPick={(f) => { setPicked(f); setQty(f.per); }} />
+        {picked && (
+          <div className="mt-3 p-3 border rounded-xl">
+            <div className="font-medium">{picked.name}</div>
+            <div className="text-xs text-gray-500 mb-2">per {picked.per} {picked.unit} — P {picked.p}g · C {picked.c}g · F {picked.f}g</div>
+            <div className="flex items-end gap-2">
+              <div>
+                <label className="label">Quantity ({picked.unit})</label>
+                <input className="input" type="number" value={qty} onChange={(e) => setQty(toNumber(e.target.value, qty))} />
+              </div>
+              <button className="btn primary" onClick={() => {
+                onAdd({ ...picked, qty });
+                setPicked(null);
+              }}>
+                <Plus className="w-4 h-4 mr-1" /> Add Entry
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+      <div>
+        <div className="border rounded-xl divide-y">
+          {(day?.entries || []).map((e, i) => (
+            <div key={i} className="p-3 flex items-center justify-between">
+              <div>
+                <div className="font-medium">{e.name}</div>
+                <div className="text-xs text-gray-500">{e.qty} {e.unit} · P {fmt((e.p * e.qty) / e.per, 0)}g · C {fmt((e.c * e.qty) / e.per, 0)}g · F {fmt((e.f * e.qty) / e.per, 0)}g</div>
+              </div>
+              <button className="icon danger" onClick={() => onDelete(i)}>
+                <Trash2 className="w-4 h-4" />
+              </button>
+            </div>
+          ))}
+          {(!day || day.entries.length === 0) && (
+            <div className="p-4 text-sm text-gray-500">No entries yet. Search and add foods on the left.</div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function TrendChart({ diary, targets }) {
+  // Build last 14 days dataset
+  const arr = [];
+  for (let i = 13; i >= 0; i--) {
+    const d = new Date();
+    d.setDate(d.getDate() - i);
+    const key = d.toISOString().slice(0, 10);
+    const entries = diary[key]?.entries || [];
+    const s = sumEntries(entries);
+    arr.push({ date: key.slice(5), kcal: Math.round(s.kcal) });
+  }
+  return (
+    <div className="h-64">
+      <ResponsiveContainer width="100%" height="100%">
+        <LineChart data={arr} margin={{ left: 6, right: 16, top: 10, bottom: 10 }}>
+          <XAxis dataKey="date" fontSize={12} />
+          <YAxis fontSize={12} />
+          <Tooltip />
+          <ReferenceLine y={Math.round(targets.targetKcal)} strokeDasharray="4 4" />
+          <Line type="monotone" dataKey="kcal" dot={false} />
+        </LineChart>
+      </ResponsiveContainer>
+    </div>
+  );
+}
+
+function DataControls({ state, dispatch }) {
+  const [busy, setBusy] = useState(false);
+
+  const exportJSON = () => {
+    const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `macroforge-data-${todayStr()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const exportCSV = () => {
+    // Flatten diary to CSV
+    const rows = [["date","food","qty","unit","protein_g","carbs_g","fat_g","kcal"]];
+    Object.entries(state.diary).forEach(([date, { entries }]) => {
+      entries.forEach((e) => {
+        const p = (e.p * e.qty) / e.per;
+        const c = (e.c * e.qty) / e.per;
+        const f = (e.f * e.qty) / e.per;
+        rows.push([date, e.name, e.qty, e.unit, p, c, f, kcal.p(p)+kcal.c(c)+kcal.f(f)]);
+      });
+    });
+    const csv = rows.map((r) => r.join(",")).join("\n");
+    const blob = new Blob([csv], { type: "text/csv" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `macroforge-diary-${todayStr()}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const importJSON = async (file) => {
+    setBusy(true);
+    try {
+      const text = await file.text();
+      const data = JSON.parse(text);
+      dispatch({ type: "IMPORT_STATE", payload: data });
+    } catch (e) {
+      alert("Import failed: " + e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-wrap gap-2">
+      <button className="btn" onClick={exportCSV}>
+        <Download className="w-4 h-4 mr-1" /> Export CSV
+      </button>
+      <button className="btn" onClick={exportJSON}>
+        <Download className="w-4 h-4 mr-1" /> Export JSON
+      </button>
+      <label className={`btn ${busy ? "opacity-70" : ""}`}>
+        <Upload className="w-4 h-4 mr-1" /> Import JSON
+        <input type="file" accept="application/json" className="hidden" onChange={(e) => e.target.files?.[0] && importJSON(e.target.files[0])} />
+      </label>
+    </div>
+  );
+}
+
+// --------------------------- Main App --------------------------- //
+export default function MacroForge() {
+  const [state, dispatch] = useReducer(reducer, initialState);
+  const [date, setDate] = useState(todayStr());
+
+  // load from localStorage
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) dispatch({ type: "LOAD", payload: JSON.parse(raw) });
+    } catch {}
+  }, []);
+
+  // persist
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch {}
+  }, [state]);
+
+  const targets = useTargets(state.profile);
+  const day = state.diary[date];
+  const totals = sumEntries(day?.entries || []);
+
+  const addEntry = (food) => dispatch({ type: "ADD_ENTRY", date, entry: food });
+  const delEntry = (idx) => dispatch({ type: "DELETE_ENTRY", date, idx });
+
+  const [showSettings, setShowSettings] = useState(false);
+
+  return (
+    <div className="min-h-screen bg-gradient-to-b from-gray-50 to-white text-gray-900">
+      <div className="max-w-6xl mx-auto px-4 py-6 md:py-10">
+        <header className="flex items-center justify-between mb-6">
+          <motion.h1
+            initial={{ opacity: 0, y: -6 }}
+            animate={{ opacity: 1, y: 0 }}
+            className="text-2xl md:text-3xl font-extrabold tracking-tight"
+          >
+            MacroForge
+          </motion.h1>
+          <div className="flex items-center gap-2">
+            <DateNav date={date} setDate={setDate} />
+            <button className="btn" onClick={() => setShowSettings((s) => !s)}>
+              <Settings className="w-4 h-4 mr-1" /> Settings
+            </button>
+          </div>
+        </header>
+
+        {showSettings && (
+          <Section title="Profile & Targets" icon={Calculator} actions={
+            <div className="flex gap-2">
+              <button className="btn" onClick={() => dispatch({ type: "UNIT_PREF", system: state.unitPref.system === "metric" ? "imperial" : "metric" })}>
+                <Scale className="w-4 h-4 mr-1" /> {state.unitPref.system === "metric" ? "Metric" : "Imperial"}
+              </button>
+              <button className="btn" onClick={() => setShowSettings(false)}>
+                <Save className="w-4 h-4 mr-1" /> Close
+              </button>
+            </div>
+          }>
+            <div className="grid md:grid-cols-3 gap-4">
+              <div className="md:col-span-2">
+                <ProfileForm
+                  profile={state.profile}
+                  onChange={(patch) => dispatch({ type: "UPDATE_PROFILE", payload: patch })}
+                />
+              </div>
+              <div className="grid content-start gap-3">
+                <Stat label="BMR" value={`${fmt(targets.bmr, 0)} kcal`} />
+                <Stat label="TDEE" value={`${fmt(targets.tdee, 0)} kcal`} />
+                <Stat label="Target Calories" value={`${fmt(targets.targetKcal, 0)} kcal`} />
+              </div>
+            </div>
+          </Section>
+        )}
+
+        <div className="grid grid-cols-1 gap-4 md:gap-6">
+          <Section title="Today’s Intake" icon={Flame} actions={
+            <div className="flex items-center gap-2">
+              <button className="btn" onClick={() => dispatch({ type: "RESET_DAY", date })}>
+                <Trash2 className="w-4 h-4 mr-1" /> Clear Day
+              </button>
+            </div>
+          }>
+            <MacroSummary targets={targets} totals={totals} />
+            <div className="mt-4">
+              <Diary date={date} day={day} onAdd={addEntry} onDelete={delEntry} foods={state.foods} />
+            </div>
+          </Section>
+
+          <Section title="Food Library" icon={PieIcon} actions={
+            <span className="text-xs text-gray-500">Custom foods persist locally</span>
+          }>
+            <AddFoodForm onAdd={(f) => {
+              const id = f.name.toLowerCase().replace(/[^a-z0-9]+/g, "-") + "-" + Math.random().toString(36).slice(2,7);
+              dispatch({ type: "ADD_FOOD", payload: { id, ...f } });
+            }} />
+            <div className="mt-3 grid md:grid-cols-2 lg:grid-cols-3 gap-2">
+              {state.foods.map((f) => (
+                <div key={f.id} className="p-3 border rounded-xl flex items-center justify-between">
+                  <div>
+                    <div className="font-medium">{f.name}</div>
+                    <div className="text-xs text-gray-500">per {f.per} {f.unit} — P {f.p}g · C {f.c}g · F {f.f}g</div>
+                  </div>
+                  {!DEFAULT_FOODS.find((d) => d.id === f.id) && (
+                    <button className="icon" onClick={() => dispatch({ type: "DELETE_FOOD", id: f.id })}>
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </Section>
+
+          <Section title="Calorie Trend (Last 14 days)" icon={Target}>
+            <TrendChart diary={state.diary} targets={targets} />
+          </Section>
+
+          <Section title="Data & Backup" icon={Upload}>
+            <DataControls state={state} dispatch={dispatch} />
+          </Section>
+        </div>
+      </div>
+
+      {/* Styles shared across the app */}
+      <style>{`
+        .label{ @apply block text-xs text-gray-500 mb-1; }
+        .input{ @apply w-full border rounded-xl px-3 py-2 focus:outline-none focus:ring-2 focus:ring-black/20; }
+        .btn{ @apply inline-flex items-center gap-1 border rounded-2xl px-3 py-2 text-sm hover:bg-gray-50; }
+        .btn.primary{ @apply bg-black text-white border-black hover:bg-gray-900; }
+        .icon{ @apply p-2 rounded-xl border hover:bg-gray-50; }
+        .icon.danger{ @apply text-red-600 border-red-200 hover:bg-red-50; }
+      `}</style>
+    </div>
+  );
+}
